@@ -151,6 +151,11 @@ impl MqttState {
             }
         }
 
+        // Unacked too. Left here, it stalls the eventloop after a clean reconnect.
+        if let Some(publish) = self.collision.take() {
+            pending.push(Request::Publish(publish));
+        }
+
         // remove and collect pending releases
         for pkid in self.outgoing_rel.ones() {
             let request = Request::PubRel(PubRel::new(pkid as u16, None));
@@ -1012,5 +1017,26 @@ mod test {
 
         // should ping
         mqtt.outgoing_ping().unwrap();
+    }
+
+    #[test]
+    fn clean_returns_collided_publish_and_clears_collision() {
+        let mut mqtt = build_mqttstate();
+
+        let mut first = build_outgoing_publish(QoS::AtLeastOnce);
+        first.pkid = 1;
+        mqtt.outgoing_publish(first).unwrap();
+
+        let mut second = build_outgoing_publish(QoS::AtLeastOnce);
+        second.pkid = 1;
+        second.payload = vec![4, 5, 6].into();
+        mqtt.outgoing_publish(second.clone()).unwrap();
+        assert!(mqtt.collision.is_some());
+
+        let pending = mqtt.clean();
+
+        assert!(mqtt.collision.is_none());
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending.last(), Some(&Request::Publish(second)));
     }
 }

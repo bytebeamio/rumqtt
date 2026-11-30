@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Deprecated
 ### Removed
 ### Fixed 
+* `MqttState::clean` now returns a publish parked by a packet id collision, which otherwise blocked all requests after a clean reconnect.
 ### Security
 
 
