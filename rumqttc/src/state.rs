@@ -113,6 +113,12 @@ impl MqttState {
             }
         }
 
+        // the collided publish was never sent; requeue it, else the
+        // collision outlives the connection and blocks all new requests
+        if let Some(publish) = self.collision.take() {
+            pending.push(Request::Publish(publish));
+        }
+
         // remove and collect pending releases
         for pkid in self.outgoing_rel.ones() {
             let request = Request::PubRel(PubRel::new(pkid as u16));

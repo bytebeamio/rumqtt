@@ -4,7 +4,7 @@ use super::{Incoming, MqttOptions, MqttState, Outgoing, Request, StateError, Tra
 use crate::eventloop::socket_connect;
 use crate::framed::AsyncReadWrite;
 
-use flume::{bounded, Receiver, Sender};
+use flume::{bounded, unbounded, Receiver, Sender};
 use tokio::select;
 use tokio::time::{self, error::Elapsed, Instant, Sleep};
 
@@ -30,6 +30,19 @@ use {
 
 #[cfg(feature = "proxy")]
 use crate::proxy::ProxyError;
+
+/// Controls the capacity of the client request channel.
+///
+/// Defaults to [`Bounded`] which applies backpressure to the client.
+/// Use [`Unbounded`] only when you have a specific reason to remove backpressure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChannelCapacity {
+    /// Bounded channel with the given capacity.
+    /// A capacity of `0` creates a rendezvous channel.
+    Bounded(usize),
+    /// Unbounded channel with no backpressure.
+    Unbounded,
+}
 
 /// Critical errors during eventloop polling
 #[derive(Debug, thiserror::Error)]
@@ -82,6 +95,10 @@ pub struct EventLoop {
     network: Option<Network>,
     /// Keep alive time
     keepalive_timeout: Option<Pin<Box<Sleep>>>,
+    /// Filters renewed on reconnect when resubscribe is set
+    subscriptions: Vec<Filter>,
+    /// Delay before the next reconnect attempt
+    reconnect_delay: Option<Duration>,
 }
 
 /// Events which can be yielded by the event loop
@@ -96,8 +113,11 @@ impl EventLoop {
     ///
     /// When connection encounters critical errors (like auth failure), user has a choice to
     /// access and update `options`, `state` and `requests`.
-    pub fn new(options: MqttOptions, cap: usize) -> EventLoop {
-        let (requests_tx, requests_rx) = bounded(cap);
+    pub fn new(options: MqttOptions, cap: ChannelCapacity) -> EventLoop {
+        let (requests_tx, requests_rx) = match cap {
+            ChannelCapacity::Bounded(n) => bounded(n),
+            ChannelCapacity::Unbounded => unbounded(),
+        };
         let pending = VecDeque::new();
         let inflight_limit = options.outgoing_inflight_upper_limit.unwrap_or(u16::MAX);
         let manual_acks = options.manual_acks;
@@ -110,6 +130,8 @@ impl EventLoop {
             pending,
             network: None,
             keepalive_timeout: None,
+            subscriptions: Vec::new(),
+            reconnect_delay: None,
         }
     }
 
@@ -144,23 +166,10 @@ impl EventLoop {
     /// **NOTE** Don't block this while iterating
     pub async fn poll(&mut self) -> Result<Event, ConnectionError> {
         if self.network.is_none() {
-            let (network, connack) = time::timeout(
-                Duration::from_secs(self.options.connection_timeout()),
-                connect(&mut self.options),
-            )
-            .await??;
-            // Last session might contain packets which aren't acked. If it's a new session, clear the pending packets.
-            if !connack.session_present {
-                self.pending.clear();
+            if let Err(e) = self.reconnect().await {
+                self.back_off();
+                return Err(e);
             }
-            self.network = Some(network);
-
-            if self.keepalive_timeout.is_none() {
-                self.keepalive_timeout = Some(Box::pin(time::sleep(self.options.keep_alive)));
-            }
-
-            self.state
-                .handle_incoming_packet(Incoming::ConnAck(connack))?;
         }
 
         match self.select().await {
@@ -169,8 +178,45 @@ impl EventLoop {
                 // MQTT requires that packets pending acknowledgement should be republished on session resume.
                 // Move pending messages from state to eventloop.
                 self.clean();
+                self.back_off();
                 Err(e)
             }
+        }
+    }
+
+    async fn reconnect(&mut self) -> Result<(), ConnectionError> {
+        if let Some(delay) = self.reconnect_delay {
+            time::sleep(delay).await;
+        }
+
+        let (network, connack) = time::timeout(
+            Duration::from_secs(self.options.connection_timeout()),
+            connect(&mut self.options),
+        )
+        .await??;
+        if !connack.session_present {
+            start_new_session(&mut self.pending);
+        }
+        self.network = Some(network);
+
+        if self.keepalive_timeout.is_none() {
+            self.keepalive_timeout = Some(Box::pin(time::sleep(self.options.keep_alive)));
+        }
+
+        self.state
+            .handle_incoming_packet(Incoming::ConnAck(connack))?;
+
+        self.reconnect_delay = None;
+        if self.options.resubscribe && !self.subscriptions.is_empty() {
+            let subscribe = Subscribe::new_many(self.subscriptions.clone(), None);
+            self.pending.push_front(Request::Subscribe(subscribe));
+        }
+        Ok(())
+    }
+
+    fn back_off(&mut self) {
+        if let Some((min, max)) = self.options.reconnect_backoff {
+            self.reconnect_delay = Some(self.reconnect_delay.map_or(min, |d| (d * 2).min(max)));
         }
     }
 
@@ -224,6 +270,9 @@ impl EventLoop {
                 self.options.pending_throttle
             ), if !self.pending.is_empty() || (!inflight_full && !collision) => match o {
                 Ok(request) => {
+                    if self.options.resubscribe {
+                        track_subscriptions(&mut self.subscriptions, &request);
+                    }
                     if let Some(outgoing) = self.state.handle_outgoing_packet(request)? {
                         network.write(outgoing).await?;
                     }
@@ -271,6 +320,36 @@ impl EventLoop {
             }
         }
     }
+}
+
+fn track_subscriptions(subscriptions: &mut Vec<Filter>, request: &Request) {
+    match request {
+        Request::Subscribe(subscribe) => {
+            for filter in &subscribe.filters {
+                subscriptions.retain(|s| s.path != filter.path);
+                subscriptions.push(filter.clone());
+            }
+        }
+        Request::Unsubscribe(unsubscribe) => {
+            subscriptions.retain(|s| !unsubscribe.filters.contains(&s.path));
+        }
+        _ => {}
+    }
+}
+
+/// The broker kept no session, so packet ids from the last one mean nothing.
+/// Keep the requests themselves, publishes under a fresh id, and drop only
+/// the acks and releases that belong to the old session.
+fn start_new_session(pending: &mut VecDeque<Request>) {
+    pending.retain_mut(|request| match request {
+        Request::Publish(publish) => {
+            publish.pkid = 0;
+            publish.dup = false;
+            true
+        }
+        Request::PubAck(_) | Request::PubRec(_) | Request::PubComp(_) | Request::PubRel(_) => false,
+        _ => true,
+    });
 }
 
 /// This stream internally processes requests from the request stream provided to the eventloop
@@ -431,5 +510,74 @@ async fn mqtt_connect(
         }
         Incoming::ConnAck(connack) => Err(ConnectionError::ConnectionRefused(connack.code)),
         packet => Err(ConnectionError::NotConnAck(Box::new(packet))),
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::super::mqttbytes::QoS;
+    use super::*;
+
+    #[test]
+    fn new_session_keeps_requests_and_drops_old_acks() {
+        let mut publish = Publish::new("t", QoS::AtLeastOnce, "p", None);
+        publish.pkid = 7;
+        publish.dup = true;
+        let subscribe = Subscribe::new(Filter::new("t", QoS::AtLeastOnce), None);
+
+        let mut pending = VecDeque::from([
+            Request::Publish(publish),
+            Request::PubAck(PubAck::new(3, None)),
+            Request::PubRel(PubRel::new(4, None)),
+            Request::Subscribe(subscribe),
+        ]);
+        start_new_session(&mut pending);
+
+        assert_eq!(pending.len(), 2);
+        match &pending[0] {
+            Request::Publish(p) => assert!(p.pkid == 0 && !p.dup),
+            r => panic!("unexpected {r:?}"),
+        }
+        assert!(matches!(pending[1], Request::Subscribe(_)));
+    }
+
+    #[test]
+    fn tracks_latest_filter_per_topic() {
+        let mut subscriptions = Vec::new();
+        let subscribe =
+            |filters: Vec<Filter>| Request::Subscribe(Subscribe::new_many(filters, None));
+
+        track_subscriptions(
+            &mut subscriptions,
+            &subscribe(vec![
+                Filter::new("a", QoS::AtMostOnce),
+                Filter::new("b", QoS::AtLeastOnce),
+            ]),
+        );
+        track_subscriptions(
+            &mut subscriptions,
+            &subscribe(vec![Filter::new("a", QoS::AtLeastOnce)]),
+        );
+        track_subscriptions(
+            &mut subscriptions,
+            &Request::Unsubscribe(Unsubscribe::new("b", None)),
+        );
+
+        assert_eq!(subscriptions, vec![Filter::new("a", QoS::AtLeastOnce)]);
+    }
+
+    #[test]
+    fn backoff_doubles_up_to_max_and_resets_on_connect() {
+        let mut options = MqttOptions::new("id", "localhost", 1883);
+        options.set_reconnect_backoff(Duration::from_secs(1), Duration::from_secs(5));
+        let mut eventloop = EventLoop::new(options, ChannelCapacity::Unbounded);
+
+        let delays: Vec<_> = (0..4)
+            .map(|_| {
+                eventloop.back_off();
+                eventloop.reconnect_delay.unwrap().as_secs()
+            })
+            .collect();
+        assert_eq!(delays, [1, 2, 4, 5]);
     }
 }

@@ -4,7 +4,7 @@ use crate::{MqttOptions, Outgoing};
 
 use crate::framed::AsyncReadWrite;
 use crate::mqttbytes::v4::*;
-use flume::{bounded, Receiver, Sender};
+use flume::{bounded, unbounded, Receiver, Sender};
 use tokio::net::{lookup_host, TcpSocket, TcpStream};
 use tokio::select;
 use tokio::time::{self, Instant, Sleep};
@@ -30,6 +30,19 @@ use {
 
 #[cfg(feature = "proxy")]
 use crate::proxy::ProxyError;
+
+/// Controls the capacity of the client request channel.
+///
+/// Defaults to [`Bounded`] which applies backpressure to the client.
+/// Use [`Unbounded`] only when you have a specific reason to remove backpressure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChannelCapacity {
+    /// Bounded channel with the given capacity.
+    /// A capacity of `0` creates a rendezvous channel.
+    Bounded(usize),
+    /// Unbounded channel with no backpressure.
+    Unbounded,
+}
 
 /// Critical errors during eventloop polling
 #[derive(Debug, thiserror::Error)]
@@ -99,8 +112,11 @@ impl EventLoop {
     ///
     /// When connection encounters critical errors (like auth failure), user has a choice to
     /// access and update `options`, `state` and `requests`.
-    pub fn new(mqtt_options: MqttOptions, cap: usize) -> EventLoop {
-        let (requests_tx, requests_rx) = bounded(cap);
+    pub fn new(mqtt_options: MqttOptions, cap: ChannelCapacity) -> EventLoop {
+        let (requests_tx, requests_rx) = match cap {
+            ChannelCapacity::Bounded(n) => bounded(n),
+            ChannelCapacity::Unbounded => unbounded(),
+        };
         let pending = VecDeque::new();
         let max_inflight = mqtt_options.inflight;
         let manual_acks = mqtt_options.manual_acks;
@@ -157,9 +173,8 @@ impl EventLoop {
                 Ok(inner) => inner?,
                 Err(_) => return Err(ConnectionError::NetworkTimeout),
             };
-            // Last session might contain packets which aren't acked. If it's a new session, clear the pending packets.
             if !connack.session_present {
-                self.pending.clear();
+                start_new_session(&mut self.pending);
             }
             self.network = Some(network);
 
@@ -298,6 +313,21 @@ impl EventLoop {
             }
         }
     }
+}
+
+/// The broker kept no session, so packet ids from the last one mean nothing.
+/// Keep the requests themselves, publishes under a fresh id, and drop only
+/// the acks and releases that belong to the old session.
+fn start_new_session(pending: &mut VecDeque<Request>) {
+    pending.retain_mut(|request| match request {
+        Request::Publish(publish) => {
+            publish.pkid = 0;
+            publish.dup = false;
+            true
+        }
+        Request::PubAck(_) | Request::PubRec(_) | Request::PubComp(_) | Request::PubRel(_) => false,
+        _ => true,
+    });
 }
 
 /// This stream internally processes requests from the request stream provided to the eventloop

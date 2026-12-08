@@ -110,6 +110,10 @@ pub struct MqttOptions {
     /// Upper limit on maximum number of inflight requests.
     /// The server may set its own maximum inflight limit, the smaller of the two will be used.
     outgoing_inflight_upper_limit: Option<u16>,
+    /// Renew subscriptions on every reconnect.
+    resubscribe: bool,
+    /// Minimum and maximum delay between reconnect attempts.
+    reconnect_backoff: Option<(Duration, Duration)>,
     #[cfg(feature = "websocket")]
     request_modifier: Option<RequestModifierFn>,
 }
@@ -145,6 +149,8 @@ impl MqttOptions {
             #[cfg(feature = "proxy")]
             proxy: None,
             outgoing_inflight_upper_limit: None,
+            resubscribe: false,
+            reconnect_backoff: None,
             #[cfg(feature = "websocket")]
             request_modifier: None,
         }
@@ -301,6 +307,30 @@ impl MqttOptions {
     /// Outgoing message rate
     pub fn pending_throttle(&self) -> Duration {
         self.pending_throttle
+    }
+
+    /// Renews every subscription made through the client on each reconnect,
+    /// so they survive a broker that lost or never kept the session.
+    pub fn set_resubscribe(&mut self, resubscribe: bool) -> &mut Self {
+        self.resubscribe = resubscribe;
+        self
+    }
+
+    /// Whether subscriptions are renewed on reconnect
+    pub fn resubscribe(&self) -> bool {
+        self.resubscribe
+    }
+
+    /// Waits between reconnect attempts, starting at `min` and doubling up to
+    /// `max` after every failure, reset once the broker acks a connection.
+    pub fn set_reconnect_backoff(&mut self, min: Duration, max: Duration) -> &mut Self {
+        self.reconnect_backoff = Some((min, max.max(min)));
+        self
+    }
+
+    /// Minimum and maximum delay between reconnect attempts
+    pub fn reconnect_backoff(&self) -> Option<(Duration, Duration)> {
+        self.reconnect_backoff
     }
 
     /// set connection timeout in secs
@@ -744,6 +774,8 @@ impl Debug for MqttOptions {
             .field("conn_timeout", &self.conn_timeout)
             .field("manual_acks", &self.manual_acks)
             .field("connect properties", &self.connect_properties)
+            .field("resubscribe", &self.resubscribe)
+            .field("reconnect_backoff", &self.reconnect_backoff)
             .finish()
     }
 }

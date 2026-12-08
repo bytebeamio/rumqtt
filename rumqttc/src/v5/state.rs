@@ -151,6 +151,12 @@ impl MqttState {
             }
         }
 
+        // the collided publish was never sent; requeue it, else the
+        // collision outlives the connection and blocks all new requests
+        if let Some(publish) = self.collision.take() {
+            pending.push(Request::Publish(publish));
+        }
+
         // remove and collect pending releases
         for pkid in self.outgoing_rel.ones() {
             let request = Request::PubRel(PubRel::new(pkid as u16, None));
@@ -798,6 +804,21 @@ mod test {
         mqtt.outgoing_publish(publish.clone()).unwrap();
         assert_eq!(mqtt.last_pkid, 0);
         assert_eq!(mqtt.inflight, 2);
+    }
+
+    #[test]
+    fn clean_requeues_collided_publish() {
+        let mut mqtt = MqttState::new(2, false);
+        let publish = build_outgoing_publish(QoS::AtLeastOnce);
+
+        mqtt.outgoing_publish(publish.clone()).unwrap();
+        mqtt.outgoing_publish(publish.clone()).unwrap();
+        mqtt.outgoing_publish(publish).unwrap();
+        assert!(mqtt.collision.is_some());
+
+        let pending = mqtt.clean();
+        assert!(mqtt.collision.is_none());
+        assert_eq!(pending.len(), 3);
     }
 
     #[test]
