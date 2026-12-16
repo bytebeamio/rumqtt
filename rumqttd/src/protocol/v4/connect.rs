@@ -71,7 +71,7 @@ pub fn write(
     write_mqtt_string(buffer, "MQTT");
 
     buffer.put_u8(0x04);
-    let flags_index = 1 + count + 2 + 4 + 1;
+    let flags_index = buffer.len();
 
     let mut connect_flags = 0;
     if connect.clean_session {
@@ -199,5 +199,45 @@ mod login {
 
     pub fn validate(login: &Login, username: &str, password: &str) -> bool {
         (login.username == *username) && (login.password == *password)
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use bytes::BytesMut;
+
+    #[test]
+    fn connect_with_login_and_will_round_trips_into_non_empty_buffer() {
+        // Regression test for #1063: the connect flags byte used to be written
+        // at an absolute offset, which broke when the buffer already held data.
+        let connect = Connect {
+            keep_alive: 10,
+            client_id: "client".to_owned(),
+            clean_session: true,
+        };
+        let login = Some(Login {
+            username: "user".to_owned(),
+            password: "pass".to_owned(),
+        });
+        let will = Some(LastWill {
+            topic: Bytes::from_static(b"will/topic"),
+            message: Bytes::from_static(b"bye"),
+            qos: QoS::AtLeastOnce,
+            retain: false,
+        });
+
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(b"PREV");
+        write(&connect, &login, &will, &mut buf).unwrap();
+
+        let prefix = buf.split_to(4);
+        assert_eq!(&prefix[..], b"PREV");
+
+        let fixed_header = check(buf.iter(), 1024).unwrap();
+        let (read_connect, read_login, read_will) = read(fixed_header, buf.freeze()).unwrap();
+        assert_eq!(read_connect, connect);
+        assert_eq!(read_login, login);
+        assert_eq!(read_will, will);
     }
 }

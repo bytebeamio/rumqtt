@@ -109,7 +109,7 @@ impl Connect {
             Protocol::V5 => buffer.put_u8(0x05),
         }
 
-        let flags_index = 1 + count + 2 + 4 + 1;
+        let flags_index = buffer.len();
 
         let mut connect_flags = 0;
         if self.clean_session {
@@ -412,5 +412,24 @@ mod test {
         // println!("{:?}", sample_bytes());
 
         assert_eq!(buf, sample_bytes());
+    }
+
+    #[test]
+    fn connect_with_login_and_will_round_trips_into_non_empty_buffer() {
+        // Regression test for #1063: the connect flags byte used to be written
+        // at an absolute offset, which broke when the buffer already held data.
+        let mut connect = Connect::new("client");
+        connect.set_login("user", "pass");
+        connect.last_will = Some(LastWill::new("will/topic", "bye", QoS::AtLeastOnce, false));
+
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(b"PREV");
+        connect.write(&mut buf).unwrap();
+
+        let prefix = buf.split_to(4);
+        assert_eq!(&prefix[..], b"PREV");
+
+        let packet = crate::mqttbytes::v4::Packet::read(&mut buf, 1024).unwrap();
+        assert_eq!(packet, crate::mqttbytes::v4::Packet::Connect(connect));
     }
 }

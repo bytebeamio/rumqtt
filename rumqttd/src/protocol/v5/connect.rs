@@ -93,7 +93,7 @@ pub fn write(
     write_mqtt_string(buffer, "MQTT");
 
     buffer.put_u8(0x05);
-    let flags_index = 1 + count + 2 + 4 + 1;
+    let flags_index = buffer.len();
 
     let mut connect_flags = 0;
     if connect.clean_session {

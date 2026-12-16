@@ -96,7 +96,7 @@ impl Connect {
         write_mqtt_string(buffer, "MQTT");
 
         buffer.put_u8(0x05);
-        let flags_index = 1 + count + 2 + 4 + 1;
+        let flags_index = buffer.len();
 
         let mut connect_flags = 0;
         if self.clean_start {
@@ -690,5 +690,38 @@ mod test {
         let size_from_bytes = dummy_bytes.len();
 
         assert_eq!(reported_size, size_from_bytes);
+    }
+
+    #[test]
+    fn connect_with_login_and_will_round_trips_into_non_empty_buffer() {
+        // Regression test for #1063: the connect flags byte used to be written
+        // at an absolute offset, which broke when the buffer already held data.
+        let connect = Connect {
+            keep_alive: 10,
+            client_id: "client".to_owned(),
+            clean_start: true,
+            properties: None,
+        };
+        let will = Some(LastWill::new(
+            "will/topic",
+            "bye",
+            QoS::AtLeastOnce,
+            false,
+            None,
+        ));
+        let login = Some(Login::new("user", "pass"));
+
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(b"PREV");
+        connect.write(&will, &login, &mut buf).unwrap();
+
+        let prefix = buf.split_to(4);
+        assert_eq!(&prefix[..], b"PREV");
+
+        let packet = crate::v5::mqttbytes::v5::Packet::read(&mut buf, None).unwrap();
+        assert_eq!(
+            packet,
+            crate::v5::mqttbytes::v5::Packet::Connect(connect, will, login)
+        );
     }
 }
