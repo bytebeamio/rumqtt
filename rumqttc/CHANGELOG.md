@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Deprecated
 ### Removed
 ### Fixed 
+* Write the CONNECT flags byte at the right position when the buffer already holds data, so login and will flags are no longer lost or overwrite earlier bytes (#1063).
 ### Security
 
 
