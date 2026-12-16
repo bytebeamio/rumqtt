@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Deprecated
 ### Removed
 ### Fixed 
+* `Publish::write` now returns `PayloadTooLong` for topics longer than 65535 bytes instead of writing a malformed packet, and leaves the buffer untouched when it returns an error (#1064).
 ### Security
 
 

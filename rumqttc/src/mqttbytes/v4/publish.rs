@@ -83,6 +83,16 @@ impl Publish {
     }
 
     pub fn write(&self, buffer: &mut BytesMut) -> Result<usize, Error> {
+        // Validate everything before touching the buffer, so an error never
+        // leaves a half-written packet behind.
+        if self.topic.len() > u16::MAX as usize {
+            return Err(Error::PayloadTooLong);
+        }
+
+        if self.qos != QoS::AtMostOnce && self.pkid == 0 {
+            return Err(Error::PacketIdZero);
+        }
+
         let len = self.len();
 
         let dup = self.dup as u8;
@@ -94,12 +104,7 @@ impl Publish {
         write_mqtt_string(buffer, self.topic.as_str());
 
         if self.qos != QoS::AtMostOnce {
-            let pkid = self.pkid;
-            if pkid == 0 {
-                return Err(Error::PacketIdZero);
-            }
-
-            buffer.put_u16(pkid);
+            buffer.put_u16(self.pkid);
         }
 
         buffer.extend_from_slice(&self.payload);
@@ -269,5 +274,39 @@ mod test {
                 0xE4
             ]
         );
+    }
+
+    #[test]
+    fn topic_longer_than_u16_max_is_rejected_without_writing() {
+        // Regression test for #1064: the topic length used to be cast to u16,
+        // silently producing a malformed packet.
+        let publish = Publish::new("a".repeat(u16::MAX as usize + 1), QoS::AtMostOnce, "x");
+        let mut buf = BytesMut::from(&b"PREV"[..]);
+
+        let result = publish.write(&mut buf);
+        assert!(matches!(result, Err(Error::PayloadTooLong)));
+        assert_eq!(&buf[..], b"PREV");
+    }
+
+    #[test]
+    fn topic_of_u16_max_still_round_trips() {
+        let mut publish = Publish::new("a".repeat(u16::MAX as usize), QoS::AtLeastOnce, "x");
+        publish.pkid = 7;
+
+        let mut buf = BytesMut::new();
+        publish.write(&mut buf).unwrap();
+
+        let packet = crate::mqttbytes::v4::Packet::read(&mut buf, 100 * 1024).unwrap();
+        assert_eq!(packet, crate::mqttbytes::v4::Packet::Publish(publish));
+    }
+
+    #[test]
+    fn zero_packet_id_is_rejected_without_writing() {
+        let publish = Publish::new("hello/world", QoS::AtLeastOnce, "x");
+        let mut buf = BytesMut::from(&b"PREV"[..]);
+
+        let result = publish.write(&mut buf);
+        assert!(matches!(result, Err(Error::PacketIdZero)));
+        assert_eq!(&buf[..], b"PREV");
     }
 }
