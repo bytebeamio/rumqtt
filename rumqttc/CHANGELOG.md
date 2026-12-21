@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 ### Changed
+* Allocate the v5 `MqttState` table of unacknowledged publishes on demand instead of reserving a slot for every packet id up to the inflight limit, which took about 14 MB per client by default.
 ### Deprecated
 ### Removed
 ### Fixed 
