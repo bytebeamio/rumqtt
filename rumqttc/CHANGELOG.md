@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed 
 * v5 client no longer stops publishing when the broker acks out of order.
 * v5 client keeps to the broker's Receive Maximum when a session resumes, and no longer loses queued publishes.
+* v5 client frees the inflight window when a PUBREC or PUBCOMP reports an error.
 ### Security
 
 

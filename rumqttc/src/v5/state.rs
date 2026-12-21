@@ -156,17 +156,17 @@ impl MqttState {
             pending.push(Request::Publish(*publish));
         }
 
-        // a publish which waits for its packet id is newer than all of them
-        if let Some(publish) = self.collision.take() {
-            pending.push(Request::Publish(publish));
-        }
-
         // remove and collect pending releases
         for pkid in self.outgoing_rel.ones() {
             let request = Request::PubRel(PubRel::new(pkid as u16, None));
             pending.push(request);
         }
         self.outgoing_rel.clear();
+
+        // a publish which waits for its packet id must stay behind the request that uses it
+        if let Some(publish) = self.collision.take() {
+            pending.push(Request::Publish(publish));
+        }
 
         // remove packed ids of incoming qos2 publishes
         self.incoming_pub.clear();
@@ -364,8 +364,6 @@ impl MqttState {
             return Err(StateError::Unsolicited(puback.pkid));
         }
 
-        self.inflight -= 1;
-
         if puback.reason != PubAckReason::Success
             && puback.reason != PubAckReason::NoMatchingSubscribers
         {
@@ -373,23 +371,9 @@ impl MqttState {
                 "PubAck Pkid = {:?}, reason: {:?}",
                 puback.pkid, puback.reason
             );
-            return Ok(None);
         }
 
-        if let Some(publish) = self.check_collision(puback.pkid) {
-            self.outgoing_pub
-                .insert(publish.pkid, Box::new(publish.clone()));
-            self.inflight += 1;
-
-            let pkid = publish.pkid;
-            let event = Event::Outgoing(Outgoing::Publish(pkid));
-            self.events.push_back(event);
-            self.collision_ping_count = 0;
-
-            return Ok(Some(Packet::Publish(publish)));
-        }
-
-        Ok(None)
+        self.release_pkid(puback.pkid)
     }
 
     fn handle_incoming_pubrec(&mut self, pubrec: &PubRec) -> Result<Option<Packet>, StateError> {
@@ -405,7 +389,8 @@ impl MqttState {
                 "PubRec Pkid = {:?}, reason: {:?}",
                 pubrec.pkid, pubrec.reason
             );
-            return Ok(None);
+            // PUBREL and PUBCOMP don't follow
+            return self.release_pkid(pubrec.pkid);
         }
 
         // NOTE: Inflight - 1 for qos2 in comp
@@ -438,15 +423,6 @@ impl MqttState {
     }
 
     fn handle_incoming_pubcomp(&mut self, pubcomp: &PubComp) -> Result<Option<Packet>, StateError> {
-        let outgoing = self.check_collision(pubcomp.pkid).map(|publish| {
-            let pkid = publish.pkid;
-            let event = Event::Outgoing(Outgoing::Publish(pkid));
-            self.events.push_back(event);
-            self.collision_ping_count = 0;
-
-            Packet::Publish(publish)
-        });
-
         if !self.outgoing_rel.contains(pubcomp.pkid as usize) {
             error!("Unsolicited pubcomp packet: {:?}", pubcomp.pkid);
             return Err(StateError::Unsolicited(pubcomp.pkid));
@@ -458,11 +434,23 @@ impl MqttState {
                 "PubComp Pkid = {:?}, reason: {:?}",
                 pubcomp.pkid, pubcomp.reason
             );
-            return Ok(None);
         }
 
+        self.release_pkid(pubcomp.pkid)
+    }
+
+    /// Frees the packet id and the window slot of a publish after its last ack, even if the ack
+    /// reports an error. Returns the publish that waited for this packet id, if there is one.
+    fn release_pkid(&mut self, pkid: u16) -> Result<Option<Packet>, StateError> {
         self.inflight -= 1;
-        Ok(outgoing)
+
+        match self.check_collision(pkid) {
+            Some(publish) => {
+                self.collision_ping_count = 0;
+                self.outgoing_publish(publish)
+            }
+            None => Ok(None),
+        }
     }
 
     fn handle_incoming_pingresp(&mut self) -> Result<Option<Packet>, StateError> {
@@ -479,7 +467,7 @@ impl MqttState {
             }
 
             let pkid = publish.pkid;
-            if self.outgoing_pub.contains_key(&pkid) {
+            if self.outgoing_pub.contains_key(&pkid) || self.outgoing_rel.contains(pkid as usize) {
                 info!("Collision on packet id = {:?}", publish.pkid);
                 self.collision = Some(publish);
                 let event = Event::Outgoing(Outgoing::AwaitAck(pkid));
@@ -792,17 +780,68 @@ mod test {
     }
 
     #[test]
-    fn clean_returns_a_collided_publish() {
+    fn packet_id_is_in_use_until_pubcomp() {
         let mut mqtt = build_mqttstate();
-        let publish = build_outgoing_publish(QoS::AtLeastOnce);
+        let publish = build_outgoing_publish(QoS::ExactlyOnce);
         mqtt.outgoing_publish(publish.clone()).unwrap();
+        mqtt.handle_incoming_pubrec(&PubRec::new(1, None)).unwrap();
+
+        // Same as 65535 packet ids later
         mqtt.last_pkid = 0;
         mqtt.outgoing_publish(publish).unwrap();
         assert!(mqtt.collision.is_some());
 
+        // PUBCOMP sends the second publish, which is tracked like any other
+        let packet = mqtt
+            .handle_incoming_pubcomp(&PubComp::new(1, None))
+            .unwrap();
+        assert!(matches!(packet, Some(Packet::Publish(_))));
+        assert_eq!(mqtt.inflight, 1);
+        assert_eq!(mqtt.clean().len(), 1);
+    }
+
+    #[test]
+    fn acks_with_errors_free_the_window() {
+        let mut mqtt = build_mqttstate();
+        for qos in [QoS::AtLeastOnce, QoS::ExactlyOnce, QoS::ExactlyOnce] {
+            mqtt.outgoing_publish(build_outgoing_publish(qos)).unwrap();
+        }
+        assert_eq!(mqtt.inflight, 3);
+
+        let mut puback = PubAck::new(1, None);
+        puback.reason = PubAckReason::NotAuthorized;
+        mqtt.handle_incoming_puback(&puback).unwrap();
+        assert_eq!(mqtt.inflight, 2);
+
+        let mut pubrec = PubRec::new(2, None);
+        pubrec.reason = PubRecReason::NotAuthorized;
+        mqtt.handle_incoming_pubrec(&pubrec).unwrap();
+        assert_eq!(mqtt.inflight, 1);
+
+        mqtt.handle_incoming_pubrec(&PubRec::new(3, None)).unwrap();
+        let mut pubcomp = PubComp::new(3, None);
+        pubcomp.reason = PubCompReason::PacketIdentifierNotFound;
+        mqtt.handle_incoming_pubcomp(&pubcomp).unwrap();
+        assert_eq!(mqtt.inflight, 0);
+    }
+
+    #[test]
+    fn clean_returns_a_collided_publish() {
+        let mut mqtt = build_mqttstate();
+        let publish = build_outgoing_publish(QoS::ExactlyOnce);
+        mqtt.outgoing_publish(publish.clone()).unwrap();
+        mqtt.last_pkid = 0;
+        mqtt.outgoing_publish(publish).unwrap();
+        assert!(mqtt.collision.is_some());
+        mqtt.handle_incoming_pubrec(&PubRec::new(1, None)).unwrap();
+
         // Resent publishes wait for a collision, so it must not outlive the connection
-        assert_eq!(mqtt.clean().len(), 2);
+        let pending = mqtt.clean();
         assert!(mqtt.collision.is_none());
+        assert!(matches!(
+            pending[..],
+            [Request::PubRel(_), Request::Publish(_)]
+        ));
     }
 
     #[test]
