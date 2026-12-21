@@ -1,5 +1,5 @@
 use super::framed::Network;
-use super::mqttbytes::v5::*;
+use super::mqttbytes::{v5::*, QoS};
 use super::{Incoming, MqttOptions, MqttState, Outgoing, Request, StateError, Transport};
 use crate::eventloop::socket_connect;
 use crate::framed::AsyncReadWrite;
@@ -123,7 +123,11 @@ impl EventLoop {
     pub fn clean(&mut self) {
         self.network = None;
         self.keepalive_timeout = None;
-        self.pending.extend(self.state.clean());
+
+        // unacked requests are older than the pending ones, which weren't sent on this connection
+        let mut pending = VecDeque::from(self.state.clean());
+        pending.append(&mut self.pending);
+        self.pending = pending;
 
         // drain requests from channel which weren't yet received
         let mut requests_in_channel: Vec<_> = self.requests_rx.drain().collect();
@@ -179,8 +183,15 @@ impl EventLoop {
         let network = self.network.as_mut().unwrap();
         // let await_acks = self.state.await_acks;
 
-        let inflight_full = self.state.inflight >= self.state.max_outgoing_inflight;
-        let collision = self.state.collision.is_some();
+        let window_open = self.state.inflight < self.state.max_outgoing_inflight
+            && self.state.collision.is_none();
+        // Publishes from the previous connection wait for the window like new requests. The rest,
+        // like PUBREL, doesn't take up the window.
+        let can_send = match self.pending.front() {
+            Some(Request::Publish(publish)) if publish.qos != QoS::AtMostOnce => window_open,
+            Some(_) => true,
+            None => window_open,
+        };
 
         // Read buffered events from previous polls before calling a new poll
         if let Some(event) = self.state.events.pop_front() {
@@ -193,36 +204,18 @@ impl EventLoop {
             // Handles pending and new requests.
             // If available, prioritises pending requests from previous session.
             // Else, pulls next request from user requests channel.
-            // If conditions in the below branch are for flow control.
-            // The branch is disabled if there's no pending messages and new user requests
-            // cannot be serviced due flow control.
-            // We read next user user request only when inflight messages are < configured inflight
-            // and there are no collisions while handling previous outgoing requests.
             //
-            // Flow control is based on ack count. If inflight packet count in the buffer is
-            // less than max_inflight setting, next outgoing request will progress. For this
-            // to work correctly, broker should ack in sequence (a lot of brokers won't)
+            // The branch is disabled while the broker's window is full. The window only counts
+            // unacked publishes. Packet ids don't depend on it, so the broker can ack in any order.
             //
-            // E.g If max inflight = 5, user requests will be blocked when inflight queue
-            // looks like this                 -> [1, 2, 3, 4, 5].
-            // If broker acking 2 instead of 1 -> [1, x, 3, 4, 5].
-            // This pulls next user request. But because max packet id = max_inflight, next
-            // user request's packet id will roll to 1. This replaces existing packet id 1.
-            // Resulting in a collision
-            //
-            // Eventloop can stop receiving outgoing user requests when previous outgoing
-            // request collided. I.e collision state. Collision state will be cleared only
-            // when correct ack is received
-            // Full inflight queue will look like -> [1a, 2, 3, 4, 5].
-            // If 3 is acked instead of 1 first   -> [1a, 2, x, 4, 5].
-            // After collision with pkid 1        -> [1b ,2, x, 4, 5].
-            // 1a is saved to state and event loop is set to collision mode stopping new
-            // outgoing requests (along with 1b).
+            // It is also disabled after a collision, which means that the next packet id still
+            // belongs to a publish which isn't acked yet, a full cycle of 65535 packet ids later.
+            // The ack for that publish resolves the collision.
             o = Self::next_request(
                 &mut self.pending,
                 &self.requests_rx,
                 self.options.pending_throttle
-            ), if !self.pending.is_empty() || (!inflight_full && !collision) => match o {
+            ), if can_send => match o {
                 Ok(request) => {
                     if let Some(outgoing) = self.state.handle_outgoing_packet(request)? {
                         network.write(outgoing).await?;
@@ -431,5 +424,129 @@ async fn mqtt_connect(
         }
         Incoming::ConnAck(connack) => Err(ConnectionError::ConnectionRefused(connack.code)),
         packet => Err(ConnectionError::NotConnAck(Box::new(packet))),
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::super::AsyncClient;
+    use super::*;
+    use bytes::BytesMut;
+    use tokio::net::TcpListener;
+
+    /// Starts a client with `count` queued QoS 1 publishes. Their payloads are 0, 1, 2...
+    async fn publish_in_background(count: u8) -> TcpListener {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut options = MqttOptions::new("test", "127.0.0.1", port);
+        options.set_clean_start(false);
+
+        let (client, mut eventloop) = AsyncClient::new(options, count as usize);
+        for i in 0..count {
+            client
+                .publish("hello/world", QoS::AtLeastOnce, false, vec![i])
+                .await
+                .unwrap();
+        }
+        tokio::spawn(async move {
+            let _client = client;
+            loop {
+                let _ = eventloop.poll().await;
+            }
+        });
+
+        listener
+    }
+
+    /// Accepts the client's next connection with a Receive Maximum of 2.
+    async fn accept(listener: &TcpListener, session_present: bool) -> Network {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut network = Network::new(stream, None);
+        assert!(matches!(network.read().await, Ok(Packet::Connect(..))));
+
+        let connack = [0x20, 6, session_present as u8, 0, 3, 0x21, 0, 2];
+        let connack = Packet::read(&mut BytesMut::from(&connack[..]), None).unwrap();
+        network.write(connack).await.unwrap();
+        network.flush().await.unwrap();
+        network
+    }
+
+    async fn next_publish(network: &mut Network) -> Publish {
+        let packet = time::timeout(Duration::from_secs(5), network.read())
+            .await
+            .expect("client stopped publishing");
+        match packet.unwrap() {
+            Packet::Publish(publish) => publish,
+            packet => panic!("Expected a publish, got {packet:?}"),
+        }
+    }
+
+    async fn assert_window_is_full(network: &mut Network) {
+        let packet = time::timeout(Duration::from_millis(100), network.read()).await;
+        assert!(packet.is_err(), "Expected no packet, got {packet:?}");
+    }
+
+    async fn ack(network: &mut Network, pkid: u16) {
+        let puback = Packet::PubAck(PubAck::new(pkid, None));
+        network.write(puback).await.unwrap();
+        network.flush().await.unwrap();
+    }
+
+    #[test]
+    fn clean_puts_unacked_publishes_before_pending_ones() {
+        let publish =
+            |i| Request::Publish(Publish::new("hello/world", QoS::AtLeastOnce, vec![i], None));
+        let mut eventloop = EventLoop::new(MqttOptions::new("test", "127.0.0.1", 1883), 10);
+        eventloop.state.handle_outgoing_packet(publish(0)).unwrap();
+        eventloop.pending.push_back(publish(1));
+
+        eventloop.clean();
+
+        let payloads: Vec<u8> = eventloop
+            .pending
+            .iter()
+            .map(|request| match request {
+                Request::Publish(publish) => publish.payload[0],
+                request => panic!("Unexpected request: {request:?}"),
+            })
+            .collect();
+        assert_eq!(payloads, [0, 1]);
+    }
+
+    #[tokio::test]
+    async fn out_of_order_acks_do_not_block_publishes() {
+        let listener = publish_in_background(4).await;
+        let mut network = accept(&listener, false).await;
+
+        next_publish(&mut network).await;
+        // The first publish is never acked
+        for i in 1..4 {
+            let publish = next_publish(&mut network).await;
+            assert_eq!(publish.payload[0], i);
+            assert_window_is_full(&mut network).await;
+            ack(&mut network, publish.pkid).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn resumed_session_resends_in_order_within_the_window() {
+        let listener = publish_in_background(6).await;
+        let mut network = accept(&listener, false).await;
+        next_publish(&mut network).await;
+        next_publish(&mut network).await;
+        assert_window_is_full(&mut network).await;
+        drop(network);
+
+        let mut network = accept(&listener, true).await;
+        let mut unacked = VecDeque::new();
+        for i in 0..6 {
+            let publish = next_publish(&mut network).await;
+            assert_eq!(publish.payload[0], i);
+            unacked.push_back(publish.pkid);
+            if unacked.len() == 2 {
+                assert_window_is_full(&mut network).await;
+                ack(&mut network, unacked.pop_front().unwrap()).await;
+            }
+        }
     }
 }

@@ -127,7 +127,8 @@ impl MqttState {
             last_pkid: 0,
             inflight: 0,
             outgoing_pub: BTreeMap::new(),
-            outgoing_rel: FixedBitSet::with_capacity(max_inflight as usize + 1),
+            // packet ids don't depend on the inflight limit
+            outgoing_rel: FixedBitSet::with_capacity(u16::MAX as usize + 1),
             incoming_pub: FixedBitSet::with_capacity(u16::MAX as usize + 1),
             collision: None,
             // TODO: Optimize these sizes later
@@ -144,9 +145,20 @@ impl MqttState {
     /// Returns inflight outgoing packets and clears internal queues
     pub fn clean(&mut self) -> Vec<Request> {
         let mut pending = Vec::with_capacity(100);
-        // remove and collect pending publishes, in packet id order
-        for publish in std::mem::take(&mut self.outgoing_pub).into_values() {
+        // remove and collect pending publishes in the order they were sent. Packet ids above
+        // `last_pkid` are the older ones, from before the packet id wrapped
+        let mut newer = std::mem::take(&mut self.outgoing_pub);
+        let older = match self.last_pkid.checked_add(1) {
+            Some(pkid) => newer.split_off(&pkid),
+            None => BTreeMap::new(),
+        };
+        for publish in older.into_values().chain(newer.into_values()) {
             pending.push(Request::Publish(*publish));
+        }
+
+        // a publish which waits for its packet id is newer than all of them
+        if let Some(publish) = self.collision.take() {
+            pending.push(Request::Publish(publish));
         }
 
         // remove and collect pending releases
@@ -647,22 +659,11 @@ impl MqttState {
     }
 
     /// http://stackoverflow.com/questions/11115364/mqtt-messageid-practical-implementation
-    /// Packet ids are incremented till maximum set inflight messages and reset to 1 after that.
-    ///
+    /// Packet ids cycle through 1..=65535. They are independent of the inflight window, which
+    /// only limits how many publishes are unacked.
     fn next_pkid(&mut self) -> u16 {
-        let next_pkid = self.last_pkid + 1;
-
-        // When next packet id is at the edge of inflight queue,
-        // set await flag. This instructs eventloop to stop
-        // processing requests until all the inflight publishes
-        // are acked
-        if next_pkid == self.max_outgoing_inflight {
-            self.last_pkid = 0;
-            return next_pkid;
-        }
-
-        self.last_pkid = next_pkid;
-        next_pkid
+        self.last_pkid = self.last_pkid.checked_add(1).unwrap_or(1);
+        self.last_pkid
     }
 }
 
@@ -700,17 +701,13 @@ mod test {
     fn next_pkid_increments_as_expected() {
         let mut mqtt = build_mqttstate();
 
-        for i in 1..=100 {
-            let pkid = mqtt.next_pkid();
-
-            // loops between 0-99. % 100 == 0 implies border
-            let expected = i % 100;
-            if expected == 0 {
-                break;
-            }
-
-            assert_eq!(expected, pkid);
+        for expected in 1..=100 {
+            assert_eq!(mqtt.next_pkid(), expected);
         }
+
+        // 0 is not a valid packet id
+        mqtt.last_pkid = u16::MAX;
+        assert_eq!(mqtt.next_pkid(), 1);
     }
 
     #[test]
@@ -763,25 +760,49 @@ mod test {
         assert_eq!(mqtt.last_pkid, 1);
         assert_eq!(mqtt.inflight, 1);
 
-        // Packet id should be set back down to 0, since we hit the limit
         mqtt.outgoing_publish(publish.clone()).unwrap();
-        assert_eq!(mqtt.last_pkid, 0);
+        assert_eq!(mqtt.last_pkid, 2);
         assert_eq!(mqtt.inflight, 2);
 
-        // This should cause a collition
-        mqtt.outgoing_publish(publish.clone()).unwrap();
-        assert_eq!(mqtt.last_pkid, 1);
-        assert_eq!(mqtt.inflight, 2);
-        assert!(mqtt.collision.is_some());
-
-        mqtt.handle_incoming_puback(&PubAck::new(1, None)).unwrap();
+        // The packet id doesn't start over at the limit, where 1 is still in use
         mqtt.handle_incoming_puback(&PubAck::new(2, None)).unwrap();
+        mqtt.outgoing_publish(publish).unwrap();
+        assert_eq!(mqtt.last_pkid, 3);
+        assert_eq!(mqtt.inflight, 2);
+        assert!(mqtt.collision.is_none());
+    }
+
+    #[test]
+    fn packet_id_in_use_after_a_full_cycle_collides() {
+        let mut mqtt = build_mqttstate();
+
+        let publish = build_outgoing_publish(QoS::AtLeastOnce);
+        mqtt.outgoing_publish(publish.clone()).unwrap();
+
+        // Same as 65535 packet ids later
+        mqtt.last_pkid = 0;
+        mqtt.outgoing_publish(publish).unwrap();
+        assert_eq!(mqtt.collision.as_ref().unwrap().pkid, 1);
         assert_eq!(mqtt.inflight, 1);
 
-        // Now there should be space in the outgoing queue
+        // The ack of the first publish sends the second one
+        mqtt.handle_incoming_puback(&PubAck::new(1, None)).unwrap();
+        assert!(mqtt.collision.is_none());
+        assert_eq!(mqtt.inflight, 1);
+    }
+
+    #[test]
+    fn clean_returns_a_collided_publish() {
+        let mut mqtt = build_mqttstate();
+        let publish = build_outgoing_publish(QoS::AtLeastOnce);
         mqtt.outgoing_publish(publish.clone()).unwrap();
-        assert_eq!(mqtt.last_pkid, 0);
-        assert_eq!(mqtt.inflight, 2);
+        mqtt.last_pkid = 0;
+        mqtt.outgoing_publish(publish).unwrap();
+        assert!(mqtt.collision.is_some());
+
+        // Resent publishes wait for a collision, so it must not outlive the connection
+        assert_eq!(mqtt.clean().len(), 2);
+        assert!(mqtt.collision.is_none());
     }
 
     #[test]
@@ -910,24 +931,43 @@ mod test {
     }
 
     #[test]
-    fn publish_after_receive_maximum_shrinks_is_tracked() {
-        // A CONNACK on reconnect can lower the window below the last packet id, and `next_pkid`
-        // then keeps counting past the old limit. Those publishes must still be tracked.
-        let mut mqtt = MqttState::new(100, false);
-        mqtt.last_pkid = 99;
-        mqtt.max_outgoing_inflight = 20;
+    fn publishes_with_packet_ids_past_the_limit_are_tracked() {
+        let mut mqtt = MqttState::new(2, false);
+        mqtt.last_pkid = 100;
 
-        for _ in 0..2 {
-            mqtt.outgoing_publish(build_outgoing_publish(QoS::AtLeastOnce))
-                .unwrap();
-        }
+        mqtt.outgoing_publish(build_outgoing_publish(QoS::AtLeastOnce))
+            .unwrap();
+        mqtt.outgoing_publish(build_outgoing_publish(QoS::ExactlyOnce))
+            .unwrap();
         assert_eq!(mqtt.inflight, 2);
 
         mqtt.handle_incoming_puback(&PubAck::new(101, None))
             .unwrap();
-        mqtt.handle_incoming_puback(&PubAck::new(100, None))
+        mqtt.handle_incoming_pubrec(&PubRec::new(102, None))
+            .unwrap();
+        mqtt.handle_incoming_pubcomp(&PubComp::new(102, None))
             .unwrap();
         assert_eq!(mqtt.inflight, 0);
+    }
+
+    #[test]
+    fn clean_returns_publishes_in_send_order_after_packet_id_wraps() {
+        let mut mqtt = build_mqttstate();
+        mqtt.last_pkid = u16::MAX - 2;
+        for _ in 0..4 {
+            mqtt.outgoing_publish(build_outgoing_publish(QoS::AtLeastOnce))
+                .unwrap();
+        }
+
+        let pkids: Vec<u16> = mqtt
+            .clean()
+            .iter()
+            .map(|request| match request {
+                Request::Publish(publish) => publish.pkid,
+                request => panic!("Unexpected request: {request:?}"),
+            })
+            .collect();
+        assert_eq!(pkids, [65534, 65535, 1, 2]);
     }
 
     #[test]
