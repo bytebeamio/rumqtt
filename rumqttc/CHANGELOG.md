@@ -9,9 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 ### Changed
+* v5 packet ids cycle through 1..=65535 instead of the inflight window, and `MqttState` keeps unacknowledged publishes in a map. It no longer reserves a slot for every packet id up to the inflight limit, which took about 14 MB per client by default.
 ### Deprecated
 ### Removed
 ### Fixed 
+* v5 client no longer stops publishing when the broker acks out of order.
+* v5 client keeps to the broker's Receive Maximum when a session resumes, and no longer loses queued publishes.
+* v5 client frees the inflight window when a PUBREC or PUBCOMP reports an error.
 ### Security
 
 
