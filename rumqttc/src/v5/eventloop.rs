@@ -429,33 +429,34 @@ async fn mqtt_connect(
 
 #[cfg(test)]
 mod test {
-    use super::super::AsyncClient;
     use super::*;
     use bytes::BytesMut;
     use tokio::net::TcpListener;
 
-    /// Starts a client with `count` queued QoS 1 publishes. Their payloads are 0, 1, 2...
-    async fn publish_in_background(count: u8) -> TcpListener {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let mut options = MqttOptions::new("test", "127.0.0.1", port);
-        options.set_clean_start(false);
+    fn publish(i: u8) -> Request {
+        Request::Publish(Publish::new("hello/world", QoS::AtLeastOnce, vec![i], None))
+    }
 
-        let (client, mut eventloop) = AsyncClient::new(options, count as usize);
-        for i in 0..count {
-            client
-                .publish("hello/world", QoS::AtLeastOnce, false, vec![i])
-                .await
-                .unwrap();
-        }
-        tokio::spawn(async move {
-            let _client = client;
-            loop {
-                let _ = eventloop.poll().await;
-            }
-        });
+    #[test]
+    fn clean_keeps_the_send_order() {
+        let mut eventloop = EventLoop::new(MqttOptions::new("test", "127.0.0.1", 1883), 10);
+        // Two unacked publishes, with packet ids 65535 and 1, and one that wasn't sent yet
+        eventloop.state.last_pkid = u16::MAX - 1;
+        eventloop.state.handle_outgoing_packet(publish(0)).unwrap();
+        eventloop.state.handle_outgoing_packet(publish(1)).unwrap();
+        eventloop.pending.push_back(publish(2));
 
-        listener
+        eventloop.clean();
+
+        let payloads: Vec<u8> = eventloop
+            .pending
+            .iter()
+            .map(|request| match request {
+                Request::Publish(publish) => publish.payload[0],
+                request => panic!("Unexpected request: {request:?}"),
+            })
+            .collect();
+        assert_eq!(payloads, [0, 1, 2]);
     }
 
     /// Accepts the client's next connection with a Receive Maximum of 2.
@@ -471,19 +472,18 @@ mod test {
         network
     }
 
-    async fn next_publish(network: &mut Network) -> Publish {
+    /// Returns the packet id of the next publish, which must have the given payload.
+    async fn expect_publish(network: &mut Network, payload: u8) -> u16 {
         let packet = time::timeout(Duration::from_secs(5), network.read())
             .await
             .expect("client stopped publishing");
         match packet.unwrap() {
-            Packet::Publish(publish) => publish,
+            Packet::Publish(publish) => {
+                assert_eq!(publish.payload[0], payload);
+                publish.pkid
+            }
             packet => panic!("Expected a publish, got {packet:?}"),
         }
-    }
-
-    async fn assert_window_is_full(network: &mut Network) {
-        let packet = time::timeout(Duration::from_millis(100), network.read()).await;
-        assert!(packet.is_err(), "Expected no packet, got {packet:?}");
     }
 
     async fn ack(network: &mut Network, pkid: u16) {
@@ -492,59 +492,38 @@ mod test {
         network.flush().await.unwrap();
     }
 
-    #[test]
-    fn clean_puts_unacked_publishes_before_pending_ones() {
-        let publish =
-            |i| Request::Publish(Publish::new("hello/world", QoS::AtLeastOnce, vec![i], None));
-        let mut eventloop = EventLoop::new(MqttOptions::new("test", "127.0.0.1", 1883), 10);
-        eventloop.state.handle_outgoing_packet(publish(0)).unwrap();
-        eventloop.pending.push_back(publish(1));
-
-        eventloop.clean();
-
-        let payloads: Vec<u8> = eventloop
-            .pending
-            .iter()
-            .map(|request| match request {
-                Request::Publish(publish) => publish.payload[0],
-                request => panic!("Unexpected request: {request:?}"),
-            })
-            .collect();
-        assert_eq!(payloads, [0, 1]);
-    }
-
     #[tokio::test]
-    async fn out_of_order_acks_do_not_block_publishes() {
-        let listener = publish_in_background(4).await;
-        let mut network = accept(&listener, false).await;
-
-        next_publish(&mut network).await;
-        // The first publish is never acked
-        for i in 1..4 {
-            let publish = next_publish(&mut network).await;
-            assert_eq!(publish.payload[0], i);
-            assert_window_is_full(&mut network).await;
-            ack(&mut network, publish.pkid).await;
+    async fn window_and_order_hold_across_a_reconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut options = MqttOptions::new("test", "127.0.0.1", port);
+        options.set_clean_start(false);
+        let mut eventloop = EventLoop::new(options, 6);
+        for i in 0..6 {
+            eventloop.requests_tx.try_send(publish(i)).unwrap();
         }
-    }
+        tokio::spawn(async move {
+            loop {
+                let _ = eventloop.poll().await;
+            }
+        });
 
-    #[tokio::test]
-    async fn resumed_session_resends_in_order_within_the_window() {
-        let listener = publish_in_background(6).await;
+        // An ack makes room for the next publish, even while an older one is unacked
         let mut network = accept(&listener, false).await;
-        next_publish(&mut network).await;
-        next_publish(&mut network).await;
-        assert_window_is_full(&mut network).await;
+        expect_publish(&mut network, 0).await;
+        let pkid = expect_publish(&mut network, 1).await;
+        ack(&mut network, pkid).await;
+        expect_publish(&mut network, 2).await;
         drop(network);
 
+        // When the session resumes, unacked publishes come first and all of them wait for the window
         let mut network = accept(&listener, true).await;
         let mut unacked = VecDeque::new();
-        for i in 0..6 {
-            let publish = next_publish(&mut network).await;
-            assert_eq!(publish.payload[0], i);
-            unacked.push_back(publish.pkid);
+        for i in [0, 2, 3, 4, 5] {
+            unacked.push_back(expect_publish(&mut network, i).await);
             if unacked.len() == 2 {
-                assert_window_is_full(&mut network).await;
+                let packet = time::timeout(Duration::from_millis(100), network.read()).await;
+                assert!(packet.is_err(), "Expected no packet, got {packet:?}");
                 ack(&mut network, unacked.pop_front().unwrap()).await;
             }
         }

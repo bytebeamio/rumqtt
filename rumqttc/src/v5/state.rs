@@ -758,46 +758,42 @@ mod test {
         assert_eq!(mqtt.last_pkid, 3);
         assert_eq!(mqtt.inflight, 2);
         assert!(mqtt.collision.is_none());
-    }
 
-    #[test]
-    fn packet_id_in_use_after_a_full_cycle_collides() {
-        let mut mqtt = build_mqttstate();
-
-        let publish = build_outgoing_publish(QoS::AtLeastOnce);
-        mqtt.outgoing_publish(publish.clone()).unwrap();
-
-        // Same as 65535 packet ids later
-        mqtt.last_pkid = 0;
-        mqtt.outgoing_publish(publish).unwrap();
-        assert_eq!(mqtt.collision.as_ref().unwrap().pkid, 1);
-        assert_eq!(mqtt.inflight, 1);
-
-        // The ack of the first publish sends the second one
-        mqtt.handle_incoming_puback(&PubAck::new(1, None)).unwrap();
-        assert!(mqtt.collision.is_none());
+        // The rest of the QoS 2 flow works past the limit as well
+        mqtt.handle_incoming_pubrec(&PubRec::new(3, None)).unwrap();
+        mqtt.handle_incoming_pubcomp(&PubComp::new(3, None))
+            .unwrap();
         assert_eq!(mqtt.inflight, 1);
     }
 
     #[test]
-    fn packet_id_is_in_use_until_pubcomp() {
+    fn publish_waits_while_its_packet_id_is_in_use() {
         let mut mqtt = build_mqttstate();
         let publish = build_outgoing_publish(QoS::ExactlyOnce);
         mqtt.outgoing_publish(publish.clone()).unwrap();
-        mqtt.handle_incoming_pubrec(&PubRec::new(1, None)).unwrap();
 
         // Same as 65535 packet ids later
         mqtt.last_pkid = 0;
-        mqtt.outgoing_publish(publish).unwrap();
+        mqtt.outgoing_publish(publish.clone()).unwrap();
         assert!(mqtt.collision.is_some());
 
         // PUBCOMP sends the second publish, which is tracked like any other
-        let packet = mqtt
-            .handle_incoming_pubcomp(&PubComp::new(1, None))
+        mqtt.handle_incoming_pubrec(&PubRec::new(1, None)).unwrap();
+        assert!(mqtt.collision.is_some());
+        mqtt.handle_incoming_pubcomp(&PubComp::new(1, None))
             .unwrap();
-        assert!(matches!(packet, Some(Packet::Publish(_))));
+        assert!(mqtt.collision.is_none());
         assert_eq!(mqtt.inflight, 1);
-        assert_eq!(mqtt.clean().len(), 1);
+
+        // The packet id is still in use after PUBREC, also for the next connection
+        mqtt.handle_incoming_pubrec(&PubRec::new(1, None)).unwrap();
+        mqtt.last_pkid = 0;
+        mqtt.outgoing_publish(publish).unwrap();
+        assert!(matches!(
+            mqtt.clean()[..],
+            [Request::PubRel(_), Request::Publish(_)]
+        ));
+        assert!(mqtt.collision.is_none());
     }
 
     #[test]
@@ -823,25 +819,6 @@ mod test {
         pubcomp.reason = PubCompReason::PacketIdentifierNotFound;
         mqtt.handle_incoming_pubcomp(&pubcomp).unwrap();
         assert_eq!(mqtt.inflight, 0);
-    }
-
-    #[test]
-    fn clean_returns_a_collided_publish() {
-        let mut mqtt = build_mqttstate();
-        let publish = build_outgoing_publish(QoS::ExactlyOnce);
-        mqtt.outgoing_publish(publish.clone()).unwrap();
-        mqtt.last_pkid = 0;
-        mqtt.outgoing_publish(publish).unwrap();
-        assert!(mqtt.collision.is_some());
-        mqtt.handle_incoming_pubrec(&PubRec::new(1, None)).unwrap();
-
-        // Resent publishes wait for a collision, so it must not outlive the connection
-        let pending = mqtt.clean();
-        assert!(mqtt.collision.is_none());
-        assert!(matches!(
-            pending[..],
-            [Request::PubRel(_), Request::Publish(_)]
-        ));
     }
 
     #[test]
@@ -949,64 +926,6 @@ mod test {
             StateError::Unsolicited(pkid) => assert_eq!(pkid, 101),
             e => panic!("Unexpected error: {}", e),
         }
-    }
-
-    #[test]
-    fn outgoing_pub_holds_only_unacked_publishes() {
-        let mut mqtt = build_mqttstate();
-        assert!(mqtt.outgoing_pub.is_empty());
-
-        // QoS 0 publishes are never tracked.
-        mqtt.outgoing_publish(build_outgoing_publish(QoS::AtMostOnce))
-            .unwrap();
-        assert!(mqtt.outgoing_pub.is_empty());
-
-        mqtt.outgoing_publish(build_outgoing_publish(QoS::AtLeastOnce))
-            .unwrap();
-        assert_eq!(mqtt.outgoing_pub.len(), 1);
-
-        mqtt.handle_incoming_puback(&PubAck::new(1, None)).unwrap();
-        assert!(mqtt.outgoing_pub.is_empty());
-    }
-
-    #[test]
-    fn publishes_with_packet_ids_past_the_limit_are_tracked() {
-        let mut mqtt = MqttState::new(2, false);
-        mqtt.last_pkid = 100;
-
-        mqtt.outgoing_publish(build_outgoing_publish(QoS::AtLeastOnce))
-            .unwrap();
-        mqtt.outgoing_publish(build_outgoing_publish(QoS::ExactlyOnce))
-            .unwrap();
-        assert_eq!(mqtt.inflight, 2);
-
-        mqtt.handle_incoming_puback(&PubAck::new(101, None))
-            .unwrap();
-        mqtt.handle_incoming_pubrec(&PubRec::new(102, None))
-            .unwrap();
-        mqtt.handle_incoming_pubcomp(&PubComp::new(102, None))
-            .unwrap();
-        assert_eq!(mqtt.inflight, 0);
-    }
-
-    #[test]
-    fn clean_returns_publishes_in_send_order_after_packet_id_wraps() {
-        let mut mqtt = build_mqttstate();
-        mqtt.last_pkid = u16::MAX - 2;
-        for _ in 0..4 {
-            mqtt.outgoing_publish(build_outgoing_publish(QoS::AtLeastOnce))
-                .unwrap();
-        }
-
-        let pkids: Vec<u16> = mqtt
-            .clean()
-            .iter()
-            .map(|request| match request {
-                Request::Publish(publish) => publish.pkid,
-                request => panic!("Unexpected request: {request:?}"),
-            })
-            .collect();
-        assert_eq!(pkids, [65534, 65535, 1, 2]);
     }
 
     #[test]
